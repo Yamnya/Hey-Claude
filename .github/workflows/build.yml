@@ -53,8 +53,8 @@ jobs:
                   applicationId "org.heyclaude.offline"
                   minSdk 29
                   targetSdk 35
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode 2
+                  versionName "1.1"
                   ndk { abiFilters "arm64-v8a" }
               }
               compileOptions {
@@ -161,7 +161,7 @@ jobs:
                   int pad = (int) (24 * getResources().getDisplayMetrics().density);
                   page.setPadding(pad, pad, pad, pad);
 
-                  text(page, "Hey Claude Offline", 28);
+                  text(page, "Hey Claude Offline 1.1", 28);
                   status = text(page, "", 18);
                   button(page, "1. Allow microphone and notifications", this::askPermissions);
                   button(page, "2. Allow display over other apps", () -> startActivity(new Intent(
@@ -269,71 +269,71 @@ jobs:
           import android.app.KeyguardManager;
           import android.content.Intent;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.SystemClock;
           import android.view.Gravity;
           import android.widget.TextView;
-          import android.widget.Toast;
 
-          /** Lights the screen, asks for the normal unlock if needed, then opens Claude. */
+          /** Lights the screen and asks for the normal unlock. WakeService then opens Claude. */
           public class WakeActivity extends Activity {
-              private static final String CLAUDE = "com.anthropic.claude";
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final Runnable checker = this::closeWhenDone;
+              private KeyguardManager keyguard;
+              private long end;
+              private boolean asked;
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
+                  keyguard = getSystemService(KeyguardManager.class);
                   TextView text = new TextView(this);
-                  text.setText("Unlock to talk to Claude");
+                  text.setText("Unlock to talk to Claude\n\nTap here if nothing appears");
                   text.setTextSize(24);
                   text.setGravity(Gravity.CENTER);
+                  text.setOnClickListener(v -> askToUnlock());
                   setContentView(text);
-                  unlockThenOpen();
+                  restart();
               }
 
               @Override
               protected void onNewIntent(Intent intent) {
                   super.onNewIntent(intent);
-                  unlockThenOpen();
+                  restart();
               }
 
-              private void unlockThenOpen() {
-                  KeyguardManager keyguard = getSystemService(KeyguardManager.class);
-                  if (!keyguard.isKeyguardLocked()) {
-                      openClaude();
-                      return;
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  // Android refuses the unlock request until this screen is really showing.
+                  if (hasFocus && !asked) {
+                      asked = true;
+                      askToUnlock();
                   }
-                  keyguard.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
-                      @Override
-                      public void onDismissSucceeded() {
-                          openClaude();
-                      }
-
-                      @Override
-                      public void onDismissCancelled() {
-                          finish();
-                      }
-
-                      @Override
-                      public void onDismissError() {
-                          finish();
-                      }
-                  });
               }
 
-              private void openClaude() {
-                  Intent assist = new Intent(Intent.ACTION_ASSIST).setPackage(CLAUDE);
-                  Intent launch = getPackageManager().getLaunchIntentForPackage(CLAUDE);
-                  if (!open(assist) && !open(launch)) {
-                      Toast.makeText(this, "The Claude app isn't installed", Toast.LENGTH_LONG).show();
-                  }
-                  finish();
+              @Override
+              protected void onDestroy() {
+                  handler.removeCallbacks(checker);
+                  super.onDestroy();
               }
 
-              private boolean open(Intent intent) {
-                  if (intent == null) return false;
-                  try {
-                      startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                      return true;
-                  } catch (RuntimeException e) {
-                      return false;
+              private void restart() {
+                  asked = false;
+                  end = SystemClock.elapsedRealtime() + WakeService.UNLOCK_TIMEOUT_MS;
+                  handler.removeCallbacks(checker);
+                  closeWhenDone();
+              }
+
+              private void askToUnlock() {
+                  if (keyguard.isKeyguardLocked()) keyguard.requestDismissKeyguard(this, null);
+              }
+
+              private void closeWhenDone() {
+                  if (!keyguard.isKeyguardLocked() || SystemClock.elapsedRealtime() > end) {
+                      finish();
+                  } else {
+                      handler.postDelayed(checker, 250);
                   }
               }
           }
@@ -370,6 +370,7 @@ jobs:
           cat > app/src/main/java/org/heyclaude/offline/WakeService.java <<'END_OF_FILE'
           package org.heyclaude.offline;
 
+          import android.app.KeyguardManager;
           import android.app.Notification;
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
@@ -385,6 +386,7 @@ jobs:
           import android.media.MediaRecorder;
           import android.os.IBinder;
           import android.os.PowerManager;
+          import android.os.SystemClock;
           import android.util.Log;
 
           import org.json.JSONArray;
@@ -411,7 +413,9 @@ jobs:
               static volatile boolean paused;
 
               private static final String TAG = "HeyClaude";
+              private static final String CLAUDE = "com.anthropic.claude";
               private static final int RATE = 16000;
+              static final long UNLOCK_TIMEOUT_MS = 30_000;
               private final Object pauseLock = new Object();
               private volatile boolean running;
               private Thread worker;
@@ -491,10 +495,11 @@ jobs:
                           }
                           status = "Listening for \"Hey Claude\"";
                           if (listen(model)) {
-                              status = "Heard you. Paused while you talk to Claude";
-                              startActivity(new Intent(this, WakeActivity.class)
-                                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                              waitForFreeMicrophone();
+                              if (waitForUnlock()) {
+                                  status = "Heard you. Paused while you talk to Claude";
+                                  openClaude();
+                                  waitForFreeMicrophone();
+                              }
                           }
                       }
                   } catch (InterruptedException e) {
@@ -548,6 +553,43 @@ jobs:
                   int percent = getSharedPreferences(PREFS, MODE_PRIVATE)
                           .getInt(THRESHOLD, DEFAULT_THRESHOLD);
                   return WakeMatcher.matches(words, confidence, percent / 100.0);
+              }
+
+              /** If the phone is locked, wakes the screen and waits for the normal unlock. */
+              private boolean waitForUnlock() throws InterruptedException {
+                  KeyguardManager keyguard = getSystemService(KeyguardManager.class);
+                  if (!keyguard.isKeyguardLocked()) return true;
+                  status = "Heard you. Waiting for you to unlock";
+                  startActivity(new Intent(this, WakeActivity.class)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  long end = SystemClock.elapsedRealtime() + UNLOCK_TIMEOUT_MS;
+                  while (running && !paused && SystemClock.elapsedRealtime() < end) {
+                      Thread.sleep(250);
+                      if (!keyguard.isKeyguardLocked()) {
+                          Thread.sleep(500); // Let the unlock animation finish.
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+
+              private void openClaude() {
+                  Intent assist = new Intent(Intent.ACTION_ASSIST).setPackage(CLAUDE);
+                  if (!open(assist) && !open(getPackageManager().getLaunchIntentForPackage(CLAUDE))) {
+                      getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                              .putString("error", "Could not open the Claude app").apply();
+                  }
+              }
+
+              private boolean open(Intent intent) {
+                  if (intent == null) return false;
+                  try {
+                      startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                      return true;
+                  } catch (RuntimeException e) {
+                      Log.w(TAG, "Could not open " + intent, e);
+                      return false;
+                  }
               }
 
               /** Leaves the microphone to Claude, then resumes once nothing has recorded for a while. */
