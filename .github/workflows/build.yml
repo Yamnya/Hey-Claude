@@ -1,0 +1,647 @@
+# Hey Claude Offline: the whole app is in this one file.
+# GitHub writes the source files below, builds the app and puts the APK under Releases.
+name: Build Hey Claude Offline
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Write settings.gradle
+        run: |
+          mkdir -p .
+          cat > settings.gradle <<'END_OF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "HeyClaudeOffline"
+          include ":app"
+          END_OF_FILE
+      - name: Write build.gradle
+        run: |
+          mkdir -p .
+          cat > build.gradle <<'END_OF_FILE'
+          plugins { id "com.android.application" version "8.9.1" apply false }
+          END_OF_FILE
+      - name: Write gradle.properties
+        run: |
+          mkdir -p .
+          cat > gradle.properties <<'END_OF_FILE'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=true
+          END_OF_FILE
+      - name: Write allowed-permissions.txt
+        run: |
+          mkdir -p .
+          cat > allowed-permissions.txt <<'END_OF_FILE'
+          android.permission.FOREGROUND_SERVICE
+          android.permission.FOREGROUND_SERVICE_MICROPHONE
+          android.permission.POST_NOTIFICATIONS
+          android.permission.RECORD_AUDIO
+          android.permission.SYSTEM_ALERT_WINDOW
+          android.permission.WAKE_LOCK
+          END_OF_FILE
+      - name: Write app/build.gradle
+        run: |
+          mkdir -p app
+          cat > app/build.gradle <<'END_OF_FILE'
+          plugins { id "com.android.application" }
+          android {
+              namespace "org.heyclaude.offline"
+              compileSdk 35
+              defaultConfig {
+                  applicationId "org.heyclaude.offline"
+                  minSdk 29
+                  targetSdk 35
+                  versionCode 1
+                  versionName "1.0"
+                  ndk { abiFilters "arm64-v8a" }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              // Offline speech recognition. These two are the only libraries in the app.
+              implementation "net.java.dev.jna:jna:5.18.1@aar"
+              implementation "com.alphacephei:vosk-android:0.3.75@aar"
+          }
+          END_OF_FILE
+      - name: Write app/src/main/AndroidManifest.xml
+        run: |
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+
+              <!-- No network: these lines strip the permissions even if a library asks for them. -->
+              <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <!-- Lets the service open a screen when it hears you. Nothing is drawn over other apps. -->
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+              <queries>
+                  <package android:name="com.anthropic.claude" />
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@android:drawable/ic_btn_speak_now"
+                  android:label="Hey Claude Offline"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".WakeActivity"
+                      android:exported="false"
+                      android:excludeFromRecents="true"
+                      android:launchMode="singleInstance"
+                      android:showWhenLocked="true"
+                      android:taskAffinity=""
+                      android:turnScreenOn="true" />
+
+                  <service
+                      android:name=".WakeService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+              </application>
+          </manifest>
+          END_OF_FILE
+      - name: Write app/src/main/java/org/heyclaude/offline/MainActivity.java
+        run: |
+          mkdir -p app/src/main/java/org/heyclaude/offline
+          cat > app/src/main/java/org/heyclaude/offline/MainActivity.java <<'END_OF_FILE'
+          package org.heyclaude.offline;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+
+          public class MainActivity extends Activity {
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final Runnable refresher = this::refresh;
+              private SharedPreferences prefs;
+              private TextView status;
+              private TextView strictness;
+              private Button pause;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  prefs = getSharedPreferences(WakeService.PREFS, MODE_PRIVATE);
+                  LinearLayout page = new LinearLayout(this);
+                  page.setOrientation(LinearLayout.VERTICAL);
+                  int pad = (int) (24 * getResources().getDisplayMetrics().density);
+                  page.setPadding(pad, pad, pad, pad);
+
+                  text(page, "Hey Claude Offline", 28);
+                  status = text(page, "", 18);
+                  button(page, "1. Allow microphone and notifications", this::askPermissions);
+                  button(page, "2. Allow display over other apps", () -> startActivity(new Intent(
+                          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:" + getPackageName()))));
+                  button(page, "3. Start listening", this::startListening);
+                  pause = button(page, "Pause", () -> startService(new Intent(this, WakeService.class)
+                          .setAction(WakeService.paused ? WakeService.RESUME : WakeService.PAUSE)));
+                  button(page, "Stop listening",
+                          () -> stopService(new Intent(this, WakeService.class)));
+
+                  strictness = text(page, "", 16);
+                  SeekBar bar = new SeekBar(this);
+                  bar.setMax(50);
+                  bar.setProgress(prefs.getInt(WakeService.THRESHOLD, WakeService.DEFAULT_THRESHOLD) - 50);
+                  bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override
+                      public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                          prefs.edit().putInt(WakeService.THRESHOLD, progress + 50).apply();
+                          refresh();
+                      }
+
+                      @Override
+                      public void onStartTrackingTouch(SeekBar seekBar) {}
+
+                      @Override
+                      public void onStopTrackingTouch(SeekBar seekBar) {}
+                  });
+                  page.addView(bar);
+                  text(page, "Higher means fewer false alarms. Lower it if it doesn't hear you.\n\n"
+                          + "After restarting the phone, open this app and tap Start again.", 14);
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setFitsSystemWindows(true);
+                  scroll.addView(page);
+                  setContentView(scroll);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  refresh();
+              }
+
+              @Override
+              protected void onPause() {
+                  handler.removeCallbacks(refresher);
+                  super.onPause();
+              }
+
+              private void refresh() {
+                  String error = prefs.getString("error", null);
+                  String problem = error == null ? "" : "\nLast problem: " + error;
+                  status.setText(WakeService.status + problem);
+                  pause.setEnabled(WakeService.active);
+                  pause.setText(WakeService.paused ? "Resume" : "Pause");
+                  strictness.setText("Strictness: "
+                          + prefs.getInt(WakeService.THRESHOLD, WakeService.DEFAULT_THRESHOLD) + "%");
+                  handler.removeCallbacks(refresher);
+                  handler.postDelayed(refresher, 1000);
+              }
+
+              private void askPermissions() {
+                  requestPermissions(Build.VERSION.SDK_INT >= 33
+                          ? new String[] {Manifest.permission.RECORD_AUDIO,
+                                  Manifest.permission.POST_NOTIFICATIONS}
+                          : new String[] {Manifest.permission.RECORD_AUDIO}, 1);
+              }
+
+              private void startListening() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                          != PackageManager.PERMISSION_GRANTED) {
+                      askPermissions();
+                      return;
+                  }
+                  prefs.edit().remove("error").apply();
+                  startForegroundService(new Intent(this, WakeService.class));
+              }
+
+              private TextView text(LinearLayout page, String value, int size) {
+                  TextView view = new TextView(this);
+                  view.setText(value);
+                  view.setTextSize(size);
+                  view.setPadding(0, 16, 0, 16);
+                  page.addView(view);
+                  return view;
+              }
+
+              private Button button(LinearLayout page, String label, Runnable action) {
+                  Button view = new Button(this);
+                  view.setText(label);
+                  view.setOnClickListener(v -> action.run());
+                  page.addView(view);
+                  return view;
+              }
+          }
+          END_OF_FILE
+      - name: Write app/src/main/java/org/heyclaude/offline/WakeActivity.java
+        run: |
+          mkdir -p app/src/main/java/org/heyclaude/offline
+          cat > app/src/main/java/org/heyclaude/offline/WakeActivity.java <<'END_OF_FILE'
+          package org.heyclaude.offline;
+
+          import android.app.Activity;
+          import android.app.KeyguardManager;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          /** Lights the screen, asks for the normal unlock if needed, then opens Claude. */
+          public class WakeActivity extends Activity {
+              private static final String CLAUDE = "com.anthropic.claude";
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  TextView text = new TextView(this);
+                  text.setText("Unlock to talk to Claude");
+                  text.setTextSize(24);
+                  text.setGravity(Gravity.CENTER);
+                  setContentView(text);
+                  unlockThenOpen();
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  unlockThenOpen();
+              }
+
+              private void unlockThenOpen() {
+                  KeyguardManager keyguard = getSystemService(KeyguardManager.class);
+                  if (!keyguard.isKeyguardLocked()) {
+                      openClaude();
+                      return;
+                  }
+                  keyguard.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
+                      @Override
+                      public void onDismissSucceeded() {
+                          openClaude();
+                      }
+
+                      @Override
+                      public void onDismissCancelled() {
+                          finish();
+                      }
+
+                      @Override
+                      public void onDismissError() {
+                          finish();
+                      }
+                  });
+              }
+
+              private void openClaude() {
+                  Intent assist = new Intent(Intent.ACTION_ASSIST).setPackage(CLAUDE);
+                  Intent launch = getPackageManager().getLaunchIntentForPackage(CLAUDE);
+                  if (!open(assist) && !open(launch)) {
+                      Toast.makeText(this, "The Claude app isn't installed", Toast.LENGTH_LONG).show();
+                  }
+                  finish();
+              }
+
+              private boolean open(Intent intent) {
+                  if (intent == null) return false;
+                  try {
+                      startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                      return true;
+                  } catch (RuntimeException e) {
+                      return false;
+                  }
+              }
+          }
+          END_OF_FILE
+      - name: Write app/src/main/java/org/heyclaude/offline/WakeMatcher.java
+        run: |
+          mkdir -p app/src/main/java/org/heyclaude/offline
+          cat > app/src/main/java/org/heyclaude/offline/WakeMatcher.java <<'END_OF_FILE'
+          package org.heyclaude.offline;
+
+          /** Decides whether recognised words contain the wake phrase. */
+          final class WakeMatcher {
+              /** The only phrases the recogniser may output. "[unk]" catches all other speech. */
+              static final String GRAMMAR =
+                      "[\"hey claude\", \"hey cloud\", \"hey\", \"cloud\", \"[unk]\"]";
+
+              private WakeMatcher() {}
+
+              static boolean matches(String[] words, double[] confidence, double threshold) {
+                  for (int i = 0; i + 1 < words.length; i++) {
+                      boolean name = words[i + 1].equals("claude") || words[i + 1].equals("cloud");
+                      if (words[i].equals("hey") && name
+                              && confidence[i] >= threshold && confidence[i + 1] >= threshold) {
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+          }
+          END_OF_FILE
+      - name: Write app/src/main/java/org/heyclaude/offline/WakeService.java
+        run: |
+          mkdir -p app/src/main/java/org/heyclaude/offline
+          cat > app/src/main/java/org/heyclaude/offline/WakeService.java <<'END_OF_FILE'
+          package org.heyclaude.offline;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.content.res.AssetManager;
+          import android.media.AudioFormat;
+          import android.media.AudioManager;
+          import android.media.AudioRecord;
+          import android.media.MediaRecorder;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+          import android.util.Log;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import org.vosk.Model;
+          import org.vosk.Recognizer;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          /** Listens for the wake phrase. Audio stays in memory and is thrown away straight after. */
+          public class WakeService extends Service {
+              static final String STOP = "org.heyclaude.offline.STOP";
+              static final String PAUSE = "org.heyclaude.offline.PAUSE";
+              static final String RESUME = "org.heyclaude.offline.RESUME";
+              static final String PREFS = "settings";
+              static final String THRESHOLD = "threshold";
+              static final int DEFAULT_THRESHOLD = 80;
+              static volatile String status = "Stopped";
+              static volatile boolean active;
+              static volatile boolean paused;
+
+              private static final String TAG = "HeyClaude";
+              private static final int RATE = 16000;
+              private final Object pauseLock = new Object();
+              private volatile boolean running;
+              private Thread worker;
+              private PowerManager.WakeLock wakeLock;
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent == null || STOP.equals(intent.getAction())) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  if (PAUSE.equals(intent.getAction()) || RESUME.equals(intent.getAction())) {
+                      if (worker == null) {
+                          stopSelf();
+                      } else {
+                          setPaused(PAUSE.equals(intent.getAction()));
+                      }
+                      return START_NOT_STICKY;
+                  }
+                  paused = false;
+                  startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                  if (worker == null) {
+                      running = true;
+                      active = true;
+                      status = "Loading speech model...";
+                      // Keeps the processor awake so it still hears you with the screen off.
+                      wakeLock = getSystemService(PowerManager.class)
+                              .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HeyClaude:listen");
+                      wakeLock.setReferenceCounted(false);
+                      wakeLock.acquire();
+                      worker = new Thread(this::run, "wake-word");
+                      worker.start();
+                  } else {
+                      setPaused(false);
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              /** Pausing closes the microphone and lets the phone sleep, so it uses almost no battery. */
+              private void setPaused(boolean pause) {
+                  if (pause) {
+                      wakeLock.release();
+                  } else {
+                      wakeLock.acquire();
+                  }
+                  synchronized (pauseLock) {
+                      paused = pause;
+                      pauseLock.notifyAll();
+                  }
+                  getSystemService(NotificationManager.class).notify(1, notification());
+              }
+
+              @Override
+              public void onDestroy() {
+                  running = false;
+                  active = false;
+                  paused = false;
+                  if (worker != null) worker.interrupt();
+                  if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                  status = "Stopped";
+                  super.onDestroy();
+              }
+
+              private void run() {
+                  try (Model model = new Model(unpackModel().getAbsolutePath())) {
+                      while (running) {
+                          synchronized (pauseLock) {
+                              while (paused) {
+                                  status = "Paused. The microphone is off";
+                                  pauseLock.wait();
+                              }
+                          }
+                          status = "Listening for \"Hey Claude\"";
+                          if (listen(model)) {
+                              status = "Heard you. Paused while you talk to Claude";
+                              startActivity(new Intent(this, WakeActivity.class)
+                                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                              waitForFreeMicrophone();
+                          }
+                      }
+                  } catch (InterruptedException e) {
+                      // Stopped by the user.
+                  } catch (Exception | LinkageError e) {
+                      Log.e(TAG, "Listening failed", e);
+                      if (running) {
+                          stopSelf();
+                          getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                                  .putString("error", String.valueOf(e)).apply();
+                      }
+                  }
+              }
+
+              /** Returns true when the wake phrase is heard, false when stopped or paused. */
+              private boolean listen(Model model) throws Exception {
+                  int min = AudioRecord.getMinBufferSize(
+                          RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                  AudioRecord mic = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE,
+                          AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                          Math.max(min, RATE * 2));
+                  try (Recognizer recognizer = new Recognizer(model, RATE, WakeMatcher.GRAMMAR)) {
+                      if (mic.getState() != AudioRecord.STATE_INITIALIZED) {
+                          throw new IOException("Could not open the microphone");
+                      }
+                      recognizer.setWords(true);
+                      mic.startRecording();
+                      short[] buffer = new short[RATE / 5];
+                      while (running && !paused) {
+                          int count = mic.read(buffer, 0, buffer.length);
+                          if (count < 0) throw new IOException("Microphone error " + count);
+                          if (recognizer.acceptWaveForm(buffer, count) && isWake(recognizer.getResult())) {
+                              return true;
+                          }
+                      }
+                      return false;
+                  } finally {
+                      mic.release();
+                  }
+              }
+
+              private boolean isWake(String json) throws Exception {
+                  JSONArray result = new JSONObject(json).optJSONArray("result");
+                  if (result == null) return false;
+                  String[] words = new String[result.length()];
+                  double[] confidence = new double[result.length()];
+                  for (int i = 0; i < words.length; i++) {
+                      words[i] = result.getJSONObject(i).getString("word");
+                      confidence[i] = result.getJSONObject(i).optDouble("conf", 0);
+                  }
+                  int percent = getSharedPreferences(PREFS, MODE_PRIVATE)
+                          .getInt(THRESHOLD, DEFAULT_THRESHOLD);
+                  return WakeMatcher.matches(words, confidence, percent / 100.0);
+              }
+
+              /** Leaves the microphone to Claude, then resumes once nothing has recorded for a while. */
+              private void waitForFreeMicrophone() throws InterruptedException {
+                  AudioManager audio = getSystemService(AudioManager.class);
+                  for (int i = 0; i < 5 && !paused; i++) Thread.sleep(2_000);
+                  int quiet = 0;
+                  while (running && !paused && quiet < 3) {
+                      quiet = audio.getActiveRecordingConfigurations().isEmpty() ? quiet + 1 : 0;
+                      Thread.sleep(2_000);
+                  }
+              }
+
+              private File unpackModel() throws IOException {
+                  File target = new File(getFilesDir(), "model");
+                  File done = new File(getFilesDir(), "model-ready-1");
+                  if (!done.exists()) {
+                      copyAssets(getAssets(), "model", target);
+                      if (!done.createNewFile()) throw new IOException("Could not save the speech model");
+                  }
+                  return target;
+              }
+
+              private static void copyAssets(AssetManager assets, String path, File target)
+                      throws IOException {
+                  String[] children = assets.list(path);
+                  if (children != null && children.length > 0) {
+                      if (!target.isDirectory() && !target.mkdirs()) {
+                          throw new IOException("Could not create " + target);
+                      }
+                      for (String child : children) {
+                          copyAssets(assets, path + "/" + child, new File(target, child));
+                      }
+                      return;
+                  }
+                  try (InputStream in = assets.open(path); OutputStream out = new FileOutputStream(target)) {
+                      byte[] buffer = new byte[65536];
+                      for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
+                  }
+              }
+
+              private Notification notification() {
+                  NotificationManager manager = getSystemService(NotificationManager.class);
+                  manager.createNotificationChannel(new NotificationChannel(
+                          "listening", "Listening", NotificationManager.IMPORTANCE_LOW));
+                  PendingIntent open = PendingIntent.getActivity(this, 0,
+                          new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  PendingIntent stop = PendingIntent.getService(this, 1,
+                          new Intent(this, WakeService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
+                  PendingIntent toggle = PendingIntent.getService(this, 2,
+                          new Intent(this, WakeService.class).setAction(paused ? RESUME : PAUSE),
+                          PendingIntent.FLAG_IMMUTABLE);
+                  return new Notification.Builder(this, "listening")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .setContentTitle(paused ? "Hey Claude is paused" : "Hey Claude is on")
+                          .setContentText(paused ? "The microphone is off."
+                                  : "The microphone is in use. Nothing leaves this phone.")
+                          .setContentIntent(open)
+                          .setOngoing(true)
+                          .addAction(new Notification.Action.Builder(
+                                  null, paused ? "Resume" : "Pause", toggle).build())
+                          .addAction(new Notification.Action.Builder(null, "Stop", stop).build())
+                          .build();
+              }
+          }
+          END_OF_FILE
+      - name: Add the offline speech model
+        run: |
+          curl -fsSL --retry 3 -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+          sha256sum model.zip
+          unzip -q model.zip
+          mkdir -p app/src/main/assets
+          mv vosk-model-small-en-us-0.15 app/src/main/assets/model
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+      - name: Build the app
+        run: |
+          gradle --no-daemon :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk HeyClaudeOffline.apk
+      - name: Fail if the app has any permission not on the list
+        run: |
+          AAPT="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)aapt2"
+          "$AAPT" dump permissions HeyClaudeOffline.apk | tee permissions.txt
+          grep -q RECORD_AUDIO permissions.txt
+          sed -n "s/^uses-permission[^:]*: name='\([^']*\)'.*/\1/p" permissions.txt | sort -u > found.txt
+          diff allowed-permissions.txt found.txt
+          echo "OK: no network permission"
+      - name: Publish the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" HeyClaudeOffline.apk --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "Build ${{ github.run_number }}" --notes "No network permission."
